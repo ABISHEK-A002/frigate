@@ -1,0 +1,477 @@
+# 🎥 Frigate NVR – Complete Codebase Walkthrough
+
+> **Audience**: Zero prior knowledge of Frigate or NVR systems.
+> **Goal**: Understand every layer of the codebase so you can confidently customize it.
+
+---
+
+## 1. What Is Frigate?
+
+**Frigate** is an open-source **Network Video Recorder (NVR)** with built-in, real-time AI object detection. It reads video streams from IP cameras (via RTSP/RTMP/HTTP), runs ML models to detect objects (people, cars, animals, etc.), saves recordings, sends alerts, and exposes a rich web UI.
+
+It runs entirely **on your own hardware** – a Raspberry Pi, a server with a GPU, or anything in between.
+
+---
+
+## 2. Top-Level Repository Layout
+
+```
+firgate_vms/
+├── frigate/              ← Python backend (the "brain")
+├── web/                  ← React + TypeScript frontend (the "face")
+├── docker/               ← All Dockerfiles & build targets
+├── migrations/           ← SQL schema migration files (peewee_migrate)
+├── docs/                 ← Documentation source (Docusaurus)
+├── config/               ← Sample config.yml placed here during dev
+├── docker-compose.yml    ← Dev environment definition
+├── Makefile              ← Convenience build & test commands
+├── labelmap.txt          ← COCO object labels (person, car, dog…)
+├── audio-labelmap.txt    ← Audio event labels (dog_bark, alarm…)
+├── benchmark.py          ← Object-detection benchmark script
+└── process_clip.py       ← Utility to process existing video clips
+```
+
+---
+
+## 3. The Startup Sequence (How Everything Boots)
+
+### 3a. Entry Point – [frigate/__main__.py](file:///c:/Users/abish_pnsgm5q/Desktop/firgate_vms/frigate/__main__.py)
+
+This is the **very first file Python runs** when you do `python -m frigate`.
+
+```
+main()
+  │
+  ├─ mp.Manager()              ← Shared-memory manager for cross-process data
+  ├─ setup_logging()           ← Structured logging via queue
+  ├─ FrigateConfig.load()      ← Parse config.yml → FrigateConfig object
+  └─ FrigateApp(config).start()
+```
+
+Key ideas:
+- Uses Python `multiprocessing` with `forkserver` mode so child processes pre-load heavy libraries (numpy, cv2, etc.) once.
+- Catches `ValidationError` from Pydantic if your YAML config contains mistakes, prints line numbers, and tries a **safe mode** fallback.
+
+### 3b. Orchestrator – [frigate/app.py](file:///c:/Users/abish_pnsgm5q/Desktop/firgate_vms/frigate/app.py) → [FrigateApp](file:///c:/Users/abish_pnsgm5q/Desktop/firgate_vms/frigate/app.py#89-674)
+
+`FrigateApp.start()` is the **choreographer**. It calls every `init_*` and `start_*` method in order:
+
+| Method | What It Does |
+|---|---|
+| [ensure_dirs()](file:///c:/Users/abish_pnsgm5q/Desktop/firgate_vms/frigate/app.py#122-145) | Creates `/config`, `/media/frigate/recordings`, `/tmp/cache`, etc. |
+| `init_camera_metrics()` | Per-camera metrics dict shared across processes |
+| `init_queues()` | `detection_queue`, `detected_frames_queue`, `timeline_queue` |
+| `init_database()` | Runs SQLite migrations (peewee_migrate), vacuums if stale |
+| `init_onvif()` | PTZ camera controller (pan/tilt/zoom over network) |
+| `init_recording_manager()` | Spawns `RecordProcess` subprocess |
+| `init_review_segment_manager()` | Spawns `ReviewProcess` subprocess |
+| `init_go2rtc()` | Finds the go2rtc sidecar process (video relay/restream) |
+| `init_embeddings_manager()` | Spawns `EmbeddingProcess` (semantic search / face recognition) |
+| `bind_database()` | Attaches SQLite DB to the main process after all forks are done |
+| `init_inter_process_communicator()` | ZMQ sockets for cross-process messaging |
+| `start_detectors()` | Spawns one `ObjectDetectProcess` per detector in config |
+| `init_dispatcher()` | Connects MQTT / WebSocket / WebPush communicators |
+| `start_video_output_processor()` | Spawns `OutputProcess` (Birdseye view, snapshots) |
+| `start_ptz_autotracker()` | Thread that moves PTZ cameras to follow detected objects |
+| `start_detected_frames_processor()` | `TrackedObjectProcessor` thread (event logic) |
+| `start_camera_processor()` | `CameraMaintainer` – manages FFmpeg subprocesses per camera |
+| `start_audio_processor()` | `AudioProcessor` subprocess (optional, per-camera) |
+| `start_storage_maintainer()` | Thread that monitors disk space |
+| `start_stats_emitter()` | Emits system stats over MQTT/WebSocket |
+| `start_timeline_processor()` | Records event timelines to DB |
+| `start_event_processor()` | Manages event lifecycle (start, update, end) |
+| `start_event_cleanup()` | Periodically purges old events per retention rules |
+| `start_record_cleanup()` | Purges old recordings per retention rules |
+| `start_watchdog()` | Restarts crashed detector processes |
+| `init_auth()` | Creates default `admin` user if none exist |
+| `uvicorn.run(...)` | Runs FastAPI HTTP server on **port 5001** |
+
+> **Key Mental Model**: Frigate is a **collection of cooperating processes** (not threads). Each major function runs in its own `multiprocessing.Process`. They communicate via `mp.Queue` objects and ZMQ sockets.
+
+---
+
+## 4. Configuration System – `frigate/config/`
+
+```
+frigate/config/
+├── config.py          ← Root FrigateConfig (Pydantic model)
+├── auth.py            ← Auth settings
+├── mqtt.py            ← MQTT broker settings
+├── proxy.py           ← Reverse proxy settings
+├── telemetry.py       ← Anonymous telemetry
+├── camera/            ← Per-camera config sub-models
+│   ├── camera.py      ← CameraConfig (the main camera model)
+│   ├── detect.py      ← Detection zone & model settings
+│   ├── record.py      ← Recording retention rules
+│   ├── motion.py      ← Motion detection sensitivity
+│   ├── objects.py     ← Which objects to track, thresholds
+│   ├── zones.py       ← Named polygonal zones
+│   ├── audio.py       ← Audio detection
+│   ├── onvif.py       ← PTZ / ONVIF settings
+│   ├── genai.py       ← Generative AI description settings
+│   ├── review.py      ← Review segment rules
+│   ├── snapshots.py   ← Snapshot rules
+│   └── ...
+```
+
+**How it works:**
+1. `FrigateConfig.load()` reads `config.yml` from `/config/config.yml`.
+2. The YAML is parsed into a tree of **Pydantic v2 models**. Every field has type validation, defaults, and constraints.
+3. Config is then **passed by reference** to every subsystem – no globals.
+
+**Example config hierarchy:**
+```
+FrigateConfig
+  └── cameras: dict[str, CameraConfig]
+        └── CameraConfig
+              ├── ffmpeg: CameraFfmpegConfig   ← stream URLs & quality
+              ├── detect: DetectConfig          ← object detection ON/OFF
+              ├── record: RecordConfig          ← when & how long to record
+              ├── motion: MotionConfig          ← sensitivity
+              ├── objects: ObjectConfig         ← which labels to track
+              ├── zones: dict[str, ZoneConfig]  ← named regions
+              └── onvif: OnvifConfig            ← PTZ
+```
+
+---
+
+## 5. The Video Pipeline (Heart of Frigate)
+
+This is the most important part to understand. Here is the **full data flow** from camera to detection:
+
+```
+IP Camera (RTSP)
+      │
+      ▼
+  go2rtc process           ← Sidecar: receives RTSP, re-streams as WebRTC/HLS/MSE for the UI
+      │
+      ▼
+  FFmpeg subprocess        ← One per camera, managed by CameraMaintainer
+  (decode, resize, encode raw frames to shared memory)
+      │
+      ▼
+  Shared Memory (SHM)      ← Zero-copy frame buffer named after the camera
+      │
+      ▼
+  ObjectDetectProcess      ← Reads from SHM, runs TF/TRT/ONNX model
+  (one per detector)            sends results to detection_queue
+      │
+      ▼
+  TrackedObjectProcessor   ← Reads detected_frames_queue
+  (thread)                      tracks objects across frames, manages zones,
+                                triggers events, sends to timeline_queue
+      │
+      ├──→ EventProcessor  ← Saves events to DB, generates thumbnails
+      ├──→ TimelineProcessor ← Saves timeline entries to DB
+      └──→ OutputProcess   ← Draws bounding boxes, Birdseye view, snapshots
+```
+
+### 5a. Camera Manager – `frigate/camera/`
+
+| File | Purpose |
+|---|---|
+| `maintainer.py` | `CameraMaintainer` – spawns/restarts FFmpeg per camera, watches for crashes |
+| `state.py` | `CameraState` – tracks per-camera state (running, error, reconnecting) |
+| `activity_manager.py` | Tracks which cameras have active detections |
+| `__init__.py` | `CameraMetrics`, `PTZMetrics` – dataclasses shared between processes |
+
+### 5b. Object Detection – `frigate/detectors/`
+
+```
+detectors/
+├── detection_runners.py   ← Base class + runner loop (reads queue, calls model)
+├── detector_config.py     ← Pydantic models for detector hardware config
+├── detector_types.py      ← Enum of supported detector types
+└── plugins/               ← One file per hardware backend:
+    ├── cpu_tfl.py         ← CPU TensorFlow Lite (default, slow)
+    ├── edgetpu_tfl.py     ← Google Coral Edge TPU (fast, ~$50)
+    ├── tensorrt.py        ← NVIDIA TensorRT (GPU, very fast)
+    ├── openvino.py        ← Intel OpenVINO (Intel GPU/CPU)
+    ├── rknn.py            ← Rockchip NPU (ARM SBCs like Orange Pi)
+    ├── hailo8l.py         ← Hailo AI accelerator
+    ├── onnx.py            ← Generic ONNX runtime
+    └── deepstack.py       ← DeepStack external API
+```
+
+**How to add a new detector**: Create a new file in `plugins/`, subclass the base detector class, implement `detect()`, and register the type in `detector_types.py`.
+
+### 5c. FFmpeg Presets – `frigate/ffmpeg_presets.py`
+
+This large file contains hardware-accelerated FFmpeg command templates for:
+- **NVIDIA** (`preset-nvidia-*`)
+- **Intel VAAPI** (`preset-vaapi-*`)
+- **AMD AMF** (`preset-amd-amf-*`)
+- **Rockchip RKMPP** (`preset-rkmpp-*`)
+- **Vulkan** (`preset-vulkan-*`)
+
+When you write `ffmpeg: preset: preset-nvidia-h264` in your config, Frigate expands this into the actual FFmpeg arguments.
+
+### 5d. Motion Detection – `frigate/motion/`
+
+Before running the expensive ML model on every frame, Frigate uses **OpenCV-based motion detection** as a pre-filter. Only regions with motion are sent to the detector. This is controlled by `MotionConfig` (sensitivity, minimum area, contour area, etc.).
+
+---
+
+## 6. Object Tracking – `frigate/track/`
+
+After detection, **tracking** keeps "the same person" as a single entity across frames.
+
+```
+track/
+├── object_processing.py   ← TrackedObjectProcessor (main tracking thread)
+└── tracked_objects.py     ← TrackedObject dataclass (bounding box history, score, zones)
+```
+
+Key concepts:
+- Each detected object gets a **UUID** (the `event.id`).
+- Frigate uses IoU (Intersection over Union) overlap between frames to link detections to the same tracked object.
+- When an object leaves the frame its tracked object "ends" → an `Event` is finalized in DB.
+
+---
+
+## 7. Events, Timeline & Review – `frigate/events/` and `frigate/review/`
+
+```
+events/
+├── maintainer.py    ← EventProcessor: saves Event to DB, manages lifecycle
+├── cleanup.py       ← EventCleanup: deletes old events per retention rules
+└── audio.py         ← AudioProcessor: listens to audio for sounds
+
+review/
+└── review.py        ← ReviewProcess: groups events into "review segments" (alert/detection)
+```
+
+**The distinction:**
+- An **Event** is a single detected object occurrence (e.g., a person seen for 5 seconds).
+- A **ReviewSegment** groups events in a time window so a user can review "everything that happened between 10:00-10:05 AM" as one reviewable unit with a severity rating (alert vs. detection).
+
+---
+
+## 8. Recording – `frigate/record/`
+
+```
+record/
+├── record.py        ← RecordProcess: segments video, manages the cache
+├── cleanup.py       ← RecordingCleanup: enforces retention policies
+└── export.py        ← Export management (cutting clips from recordings)
+```
+
+Recordings are stored as **10-second `.mp4` segments** in `/media/frigate/recordings/{camera}/{YYYY-MM}/{DD}/{HH}/`. The `Recordings` database table tracks each segment's path, start/end time, and whether motion/objects were detected.
+
+---
+
+## 9. Embeddings & AI Features – `frigate/embeddings/` and `frigate/genai/`
+
+```
+embeddings/       ← Semantic search, face recognition, license plates
+genai/            ← LLM-generated descriptions for events (OpenAI, Ollama, etc.)
+```
+
+**Semantic Search**: When enabled, Frigate generates **vector embeddings** of detected objects' thumbnail images using a vision model (CLIP-style). You can then search "show me all people wearing red" using natural language.
+
+**Face Recognition**: Compares detected faces against a library you build in Settings → Face Library.
+
+**GenAI Descriptions**: After an event ends, Frigate can call an LLM (OpenAI GPT-4V, Ollama, etc.) with the thumbnail and ask it to describe what happened.
+
+---
+
+## 10. Communications – `frigate/comms/`
+
+All inter-process and external messaging goes through this layer:
+
+| Module | Protocol | Purpose |
+|---|---|---|
+| `mqtt.py` | MQTT | Publish events/detections to your smart home (Home Assistant, Node-RED) |
+| `ws.py` | WebSocket | Real-time push to the web UI |
+| `webpush.py` | Web Push | Browser push notifications |
+| `inter_process.py` | ZMQ IPC | High-speed messages between Frigate processes |
+| `zmq_proxy.py` | ZMQ | Proxy/broker between multiple sockets |
+| `dispatcher.py` | All | Routes messages to the right communicators |
+
+**The Dispatcher** is the central message router. Every subsystem that wants to publish a message (e.g., "object detected on front_door") calls `dispatcher.publish(topic, payload)`, and the dispatcher fans it out to MQTT, WebSocket, etc.
+
+---
+
+## 11. PTZ (Pan-Tilt-Zoom) – `frigate/ptz/`
+
+```
+ptz/
+├── onvif.py       ← OnvifController: sends ONVIF commands to PTZ cameras
+└── autotrack.py   ← PtzAutoTrackerThread: automatically moves camera to follow objects
+```
+
+**ONVIF** is a standard protocol for IP camera control. If your camera supports it, Frigate can pan/tilt/zoom it via the network. The `autotrack` feature moves the camera automatically to keep detected objects in the center of the frame.
+
+---
+
+## 12. The REST API – `frigate/api/`
+
+Built with **FastAPI** (async Python web framework). Each file is a router for a domain:
+
+| File | Routes |
+|---|---|
+| `auth.py` | `POST /api/login`, `GET /api/profile`, user management |
+| `camera.py` | `GET /api/cameras`, camera snapshot & stream endpoints |
+| `event.py` | `GET /api/events`, `DELETE /api/events/{id}`, subLabel, etc. |
+| `media.py` | `GET /vod/{camera}/...` (video-on-demand HLS streams) |
+| `record.py` | `GET /api/recordings/{camera}` |
+| `review.py` | `GET /api/review`, `PATCH /api/review/{id}/viewed` |
+| `export.py` | `POST /api/export/{camera}`, manage clips |
+| `chat.py` | `POST /api/chat` (GenAI chat about events) |
+| `classification.py` | Custom classification model management |
+| `notification.py` | Web Push subscription management |
+
+The API runs on **port 5001** (internal). Nginx (inside the Docker container) proxies port 8971 → 5001, and also serves the built frontend files.
+
+---
+
+## 13. The Database – `frigate/models.py` + `migrations/`
+
+Frigate uses **SQLite** via the **Peewee ORM**. The DB lives at `/config/frigate.db`.
+
+| Model | What it stores |
+|---|---|
+| `Event` | Each detected-object occurrence (label, camera, start/end, score, thumbnail) |
+| `Timeline` | Granular event timeline (entered_zone, left_zone, audio_heard…) |
+| `Recordings` | 10-second video segment metadata |
+| `ReviewSegment` | Grouped review periods |
+| `Previews` | WebP preview animations |
+| `Export` | User-created clip exports |
+| `User` | Auth users (username, role, password_hash) |
+| `Trigger` | Semantic search triggers (vector embeddings) |
+| `Regions` | Per-camera detection grid regions |
+
+Schema changes are tracked in `migrations/` as numbered Python migration scripts run automatically on startup.
+
+---
+
+## 14. The Web Frontend – `web/`
+
+Built with **React + TypeScript + Vite + TailwindCSS**.
+
+```
+web/src/
+├── App.tsx              ← Root component, routing (React Router v6)
+├── pages/               ← One file per page/route:
+│   ├── Live.tsx         ← Live camera grid view
+│   ├── Events.tsx       ← Events browser with filters
+│   ├── Explore.tsx      ← Semantic search UI
+│   ├── Replay.tsx       ← Debug replay viewer
+│   ├── Settings.tsx     ← All settings (cameras, users, auth, etc.)
+│   ├── ConfigEditor.tsx ← YAML config editor in browser
+│   ├── FaceLibrary.tsx  ← Face recognition library management
+│   ├── Exports.tsx      ← Clip exports manager
+│   ├── Logs.tsx         ← System log viewer
+│   └── System.tsx       ← System stats dashboard
+├── components/          ← 300+ reusable UI components (buttons, dialogs, camera cards…)
+├── hooks/               ← Custom React hooks (useFrigateStats, useCameraActivity…)
+├── types/               ← TypeScript type definitions matching the API models
+├── api/                 ← API client functions (fetch wrappers)
+├── utils/               ← Helpers (date formatting, string utils…)
+└── views/               ← Larger composed view panels
+```
+
+**Live streaming**: The frontend connects to **go2rtc** for live video streams (WebRTC/MSE/HLS), bypassing the Python backend for minimal latency. The Python API is only used for metadata, events, and configuration.
+
+---
+
+## 15. go2rtc – The Video Relay
+
+**go2rtc** is a separate Go binary bundled inside the Docker image. It:
+1. Receives RTSP streams from your cameras
+2. Re-streams them to the browser as **WebRTC** (lowest latency), **MSE** (Media Source Extensions), or **HLS**
+3. Provides the `/live/webrtc` and `/live/mse` endpoints the UI uses
+
+Frigate auto-generates the go2rtc configuration based on your camera config. You can also add raw `go2rtc:` entries to your `config.yml` for advanced stream routing.
+
+---
+
+## 16. Docker Architecture – `docker/`
+
+```
+docker/
+└── main/
+    ├── Dockerfile        ← Multi-stage build (base → deps → frigate → devcontainer)
+    ├── nginx.conf        ← Reverse proxy (port 8971 → 5001 API, /vod/ → go2rtc)
+    └── ...
+```
+
+The production Docker image bundles:
+- Python + all dependencies
+- The built React frontend (served statically)
+- go2rtc binary
+- FFmpeg (with hardware codec support)
+- Nginx (the public-facing web server on port 8971)
+
+---
+
+## 17. Constants – `frigate/const.py`
+
+All hard-coded paths, limits, and topic strings live here. When customizing, this is a key file to know:
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `CONFIG_DIR` | `/config` | YAML config, DB, cache markers |
+| `RECORD_DIR` | `/media/frigate/recordings` | Video segments |
+| `CLIPS_DIR` | `/media/frigate/clips` | Snapshots, thumbnails, faces |
+| `CACHE_DIR` | `/tmp/cache` | Short-lived frame/segment cache |
+| `BIRDSEYE_PIPE` | `/tmp/cache/birdseye` | Named pipe for Birdseye view |
+
+---
+
+## 18. Key Concepts Summary
+
+| Concept | What it means |
+|---|---|
+| **Event** | A detected object (with UUID) that appeared in camera view |
+| **ReviewSegment** | A time window grouping events for human review |
+| **Timeline** | Granular log of what happened during an event |
+| **Detection** | Running the ML model on a single frame region |
+| **Tracking** | Linking detections across frames to the same entity |
+| **Zone** | A named polygon region on the camera image |
+| **Detector** | Hardware/software running the ML model (CPU, GPU, TPU…) |
+| **go2rtc** | The video stream relay (separate process, not Python) |
+| **Dispatcher** | Central message bus between all Frigate subsystems |
+| **Shared Memory** | Zero-copy frame passing between camera capture & detector |
+
+---
+
+## 19. Where to Start When Customizing
+
+| What you want to change | Where to look |
+|---|---|
+| Add a new API endpoint | `frigate/api/` – add a new router or extend an existing one |
+| Change how events are saved | `frigate/events/maintainer.py` |
+| Add a new detector backend | `frigate/detectors/plugins/` |
+| Modify camera config options | `frigate/config/camera/` |
+| Change the UI layout | `web/src/pages/` and `web/src/components/` |
+| Add a new MQTT topic | `frigate/comms/dispatcher.py` + `frigate/comms/mqtt.py` |
+| Change recording behavior | `frigate/record/record.py` |
+| Add a database field | `frigate/models.py` + create a migration in `migrations/` |
+| Change authentication | `frigate/api/auth.py` + `frigate/config/auth.py` |
+
+---
+
+## 20. Process Map
+
+```mermaid
+graph TD
+    A[__main__.py] --> B[FrigateApp.start]
+    B --> C[CameraMaintainer\nfrigate/camera/]
+    B --> D[ObjectDetectProcess\nfrigate/detectors/]
+    B --> E[TrackedObjectProcessor\nfrigate/track/]
+    B --> F[RecordProcess\nfrigate/record/]
+    B --> G[ReviewProcess\nfrigate/review/]
+    B --> H[EmbeddingProcess\nfrigate/embeddings/]
+    B --> I[OutputProcess\nfrigate/output/]
+    B --> J[AudioProcessor\nfrigate/events/audio.py]
+    B --> K[FastAPI / uvicorn\nfrigate/api/]
+    C -- frames via SHM --> D
+    D -- detections via Queue --> E
+    E -- events via Queue --> F
+    E -- timeline via Queue --> L[TimelineProcessor]
+    E --> G
+    K --> M[Web Browser\nweb/]
+    N[go2rtc binary] -- WebRTC/HLS --> M
+    C -- RTSP --> N
+```
